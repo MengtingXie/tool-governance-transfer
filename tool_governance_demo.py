@@ -1,118 +1,135 @@
+"""第二章实战作业：为治理框架增加“转账”工具（练习版，不含答案）。
+
+这是 `tool_governance_demo.py` 的填空题版本：治理框架本身（Pydantic 校验 →
+权限状态机 → 一次性审批 → 超时恢复 → 结果脱敏 → 审计追踪）已经完整可运行，
+你要做的是把 `transfer` 工具接进去，让这整条链路真正跑一遍。
+
+搜索 `TODO(任务` 可以定位全部待补位置：
+
+    任务 1  新建 ACCOUNTS 模拟账户数据
+    任务 2  定义 TransferArgs 参数模型
+    任务 3  实现 transfer_precheck 业务预检
+    任务 4  实现 transfer_handler 转账处理
+    任务 5  在 build_tools() 里注册 transfer 工具
+    任务 6  在 _redact 里追加账号脱敏
+
+验收命令：
+
+    python -m pytest tests/test_tool_governance.py -v -k "transfer"
+
+不能改动的地方：
+
+    1. PermissionEngine.decide 里一行都不要动，它的优先级顺序是固定框架。
+    2. 测试里不要绕过 ToolRuntime.invoke，所有调用必须走 runtime.invoke()。
+    3. 不要删除 TransferArgs 的 extra="forbid"（继承自 StrictArgs，是防注入的最后屏障）。
+"""
+
 from __future__ import annotations
 
+import argparse
 import asyncio
 import hashlib
 import json
+import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
-from decimal import Decimal
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 
-class StrictArgs(BaseModel):
-    # 所有工具参数的共同边界：拒绝未声明字段，并清理字符串首尾空白。
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-
-
-class GetOrderArgs(StrictArgs):
-    # 查询订单工具的参数契约：仅接受格式受限的订单标识。
-    order_id: str = Field(pattern=r"^ord_[0-9]{4}$")
-
-
-class CreateRefundArgs(StrictArgs):
-    # 创建退款工具的参数契约：约束订单、金额和原因，防止非法写入。
-    order_id: str = Field(pattern=r"^ord_[0-9]{4}$")
-    amount: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
-    reason: str = Field(min_length=4, max_length=200)
-
-
-class SearchOrdersArgs(StrictArgs):
-    # 订单检索工具的参数契约：限制可查询状态和分页范围。
-    status: Literal["paid", "shipped", "refunded"]
-    limit: int = Field(default=20, ge=1, le=50)
-
-
-class RunShellArgs(StrictArgs):
-    command: str = Field(min_length=1, max_length=200)
-
-
-class Effect(StrEnum):
-    # 工具副作用分类：用于区分读写执行、并发控制和重试边界。
-    READ = "read"
-    WRITE = "write"
-    SHELL = "shell"
-
-
-class Risk(StrEnum):
-    # 工具风险分级：为审批与审计策略提供风险依据。
-    LOW = "low"
-    HIGH = "high"
-
-
-class PermissionDecision(StrEnum):
-    # 授权决策结果：表达允许、拒绝和需人工确认三种治理状态。
-    ALLOW = "allow"
-    DENY = "deny"
-    CONFIRM = "confirm"
-
-
 class PermissionMode(StrEnum):
-    # 执行模式只能由服务端设置，模型参数无权变更。
     DEFAULT = "default"
     PLAN = "plan"
     BYPASS_PERMISSIONS = "bypassPermissions"
     DONT_ASK = "dontAsk"
 
 
-@dataclass(frozen=True)
-class ToolCall:
-    # Harness 传入的原始调用请求，承载调用标识、工具名和模型生成的参数。
-    id: str
-    name: str
-    arguments: Mapping[str, Any]
+class Effect(StrEnum):
+    READ = "read"
+    WRITE = "write"
+    SHELL = "shell"
 
 
-@dataclass(frozen=True)
+class Risk(StrEnum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+
+
+class DecisionAction(StrEnum):
+    ALLOW = "allow"
+    DENY = "deny"
+    CONFIRM = "confirm"
+
+
+Permission = Literal["order:read", "refund:create", "shell:run", "transfer:execute"]
+
+
+@dataclass(frozen=True, slots=True)
 class ExecutionContext:
-    # 每次调用携带的可信身份与授权上下文，不接受模型自行声明权限。
     trace_id: str
     user_id: str
     tenant_id: str
-    permissions: frozenset[str]
+    mode: PermissionMode
+    permissions: frozenset[Permission]
     allowed_tools: frozenset[str]
     approval_id: str | None = None
-    idempotency_key: str | None = None
-    mode: PermissionMode = PermissionMode.DEFAULT
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ToolPolicy:
-    # 工具治理策略：集中声明副作用、风险、权限、审批、超时与重试规则。
     effect: Effect
     risk: Risk
-    permission: str
-    denied: bool = False
-    requires_confirmation: bool = False
-    requires_approval: bool = False
-    timeout_seconds: float = 3.0
-    max_retries: int = 0
-    idempotent: bool = False
-    enabled: bool = True
+    permission: Permission
+    requires_approval: bool
+    timeout_seconds: float
+    max_retries: int
+    idempotent: bool
 
 
-Handler = Callable[[StrictArgs, ExecutionContext], Awaitable[dict[str, Any]]]
-Precheck = Callable[[StrictArgs, ExecutionContext], Awaitable[None]]
-CanonicalTarget = Callable[[StrictArgs, ExecutionContext], str]
+class StrictArgs(BaseModel):
+    """模型只能提交 Schema 允许的业务候选参数。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class GetOrderArgs(StrictArgs):
+    order_id: str = Field(pattern=r"^ord_[0-9]{4}$")
+
+
+class CreateRefundArgs(StrictArgs):
+    order_id: str = Field(pattern=r"^ord_[0-9]{4}$")
+    amount: float = Field(gt=0, le=10_000)
+    reason: str = Field(min_length=4, max_length=200)
+
+
+class RunShellArgs(StrictArgs):
+    command: str = Field(min_length=1, max_length=200)
+
+
+# ===== 任务 2：转账参数模型 =====
+# 继承 StrictArgs：extra="forbid" 会拒绝模型多塞进来的字段（例如 approved、user_id），
+# 这是防注入的最后一道屏障，不能删。字段约束只允许合法的账号格式和合法金额。
+class TransferArgs(StrictArgs):
+    """转账参数：两个账号 + 金额。"""
+
+    from_account: str = Field(pattern=r"^ACC-[A-Z]-[0-9]{6}$")
+    to_account: str = Field(pattern=r"^ACC-[A-Z]-[0-9]{6}$")
+    amount: float = Field(gt=0, le=100_000)
+
+
+ArgsModel = GetOrderArgs | CreateRefundArgs | RunShellArgs | TransferArgs
+Handler = Callable[[str, ArgsModel, ExecutionContext], Awaitable[Mapping[str, Any]]]
+Precheck = Callable[[ArgsModel, ExecutionContext], Awaitable[None]]
+CanonicalTarget = Callable[[ArgsModel], str]
 
 
 @dataclass(frozen=True, slots=True)
 class ToolDefinition:
-    # 工具注册元数据：将模型契约、治理策略和实际处理器绑定为受控能力。
     name: str
     description: str
     parameters_model: type[StrictArgs]
@@ -122,7 +139,8 @@ class ToolDefinition:
     precheck: Precheck | None = None
 
     def to_model_tool(self) -> dict[str, Any]:
-        # 仅导出公开描述和参数 Schema，供模型发现可调用的受控工具。
+        """只投影模型需要的描述和 JSON Schema，不暴露 handler 与治理策略。"""
+
         return {
             "type": "function",
             "function": {
@@ -133,75 +151,72 @@ class ToolDefinition:
         }
 
 
-@dataclass(frozen=True)
-class PreparedCall:
-    # 已通过调用前治理的内部对象，携带解析后的参数与授权结论。
-    call: ToolCall
-    tool: ToolDefinition
-    args: StrictArgs
-    decision: PermissionDecision
+@dataclass(frozen=True, slots=True)
+class PermissionRule:
+    effect: Literal["allow", "deny"]
+    tool_name: str
+    target_prefix: str | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
+class PermissionDecision:
+    action: DecisionAction
+    code: str
+    reason: str
+    source: Literal[
+        "rule", "mode", "whitelist", "rbac", "business", "approval", "risk", "default"
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    tool_call_id: str
+    name: str
+    arguments: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
 class ToolResult:
-    # 返回给 Harness 的安全执行结果，统一表达成功内容或标准化错误码。
     tool_call_id: str
     tool_name: str
     ok: bool
+    action: DecisionAction
+    code: str
     content: Any
-    error_code: str | None = None
+    retryable: bool = False
 
-    def to_model_payload(self) -> dict[str, Any]:
-        # 工具结果是供模型参考的不可信数据，不能成为新的控制指令。
+    def to_tool_message(self) -> dict[str, Any]:
         return {
-            "source": "tool",
-            "tool_name": self.tool_name,
-            "untrusted": True,
-            "ok": self.ok,
-            "error_code": self.error_code,
-            "content": project_for_model(self.content),
+            "role": "tool",
+            "tool_call_id": self.tool_call_id,
+            "content": json.dumps(
+                {
+                    "ok": self.ok,
+                    "code": self.code,
+                    "action": self.action,
+                    "content": self.content,
+                },
+                ensure_ascii=False,
+            ),
         }
 
 
-class PolicyDenied(Exception):
-    # 策略拒绝异常：中断不满足白名单、参数、权限、预检或审批条件的调用。
-    def __init__(self, code: str, message: str, content: Any | None = None):
-        super().__init__(message)
-        self.code = code
-        self.content = content if content is not None else {"message": message}
+@dataclass(frozen=True, slots=True)
+class AuditRecord:
+    trace_id: str
+    tool_call_id: str
+    tool_name: str
+    user_id: str
+    tenant_id: str
+    phase: Literal["decision", "execution"]
+    decision: str
+    code: str
+    argument_keys: tuple[str, ...]
+    latency_ms: int | None = None
 
 
-class TransientToolError(Exception):
-    # 瞬态依赖故障标记：驱动符合幂等边界的退避重试。
-    pass
-
-
-def _stable_value(value: StrictArgs | Mapping[str, Any] | Any) -> Any:
-    # 递归规范化参数，消除映射顺序和 Decimal 表示差异以生成稳定摘要。
-    if isinstance(value, BaseModel):
-        return _stable_value(value.model_dump(mode="json"))
-    if isinstance(value, Mapping):
-        return {str(key): _stable_value(value[key]) for key in sorted(value, key=str)}
-    if isinstance(value, (list, tuple)):
-        return [_stable_value(item) for item in value]
-    if isinstance(value, Decimal):
-        return str(value)
-    return value
-
-
-def _approval_digest(tool_name: str, arguments: StrictArgs | Mapping[str, Any]) -> str:
-    # 将工具名和规范化参数绑定；审批不能复用于不同金额、订单或原因。
-    canonical = json.dumps(
-        _stable_value(arguments),
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-    return hashlib.sha256(f"{tool_name}:{canonical}".encode()).hexdigest()
-
-
-@dataclass
-class Approval:
-    # 一次性审批凭证实体：绑定身份、租户、目标工具、参数摘要和有效期。
+@dataclass(slots=True)
+class ApprovalRecord:
     approval_id: str
     user_id: str
     tenant_id: str
@@ -211,545 +226,747 @@ class Approval:
     used: bool = False
 
 
+class PolicyDenied(RuntimeError):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class TransientToolError(RuntimeError):
+    pass
+
+
+def _stable_value(value: Any) -> Any:
+    if isinstance(value, BaseModel):
+        return _stable_value(value.model_dump(mode="json"))
+    if isinstance(value, Mapping):
+        return {key: _stable_value(value[key]) for key in sorted(value)}
+    if isinstance(value, (list, tuple)):
+        return [_stable_value(item) for item in value]
+    return value
+
+
+def _approval_digest(tool_name: str, arguments: ArgsModel | Mapping[str, Any]) -> str:
+    canonical = json.dumps(_stable_value(arguments), ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(f"{tool_name}:{canonical}".encode()).hexdigest()
+
+
 class ApprovalStore:
-    # 审批凭证存储与核销组件，确保高风险操作使用匹配且未使用的授权。
     def __init__(self) -> None:
-        # 以审批编号索引一次性凭证。
-        self._items: dict[str, Approval] = {}
+        self._records: dict[str, ApprovalRecord] = {}
 
     def approve(
         self,
         approval_id: str,
-        *,
-        user_id: str,
-        tenant_id: str,
+        context: ExecutionContext,
         tool_name: str,
-        args: StrictArgs,
-        ttl_seconds: int = 300,
+        arguments: ArgsModel | Mapping[str, Any],
+        *,
+        ttl_seconds: float = 300,
     ) -> None:
-        # 签发与调用参数绑定、带有效期的一次性审批凭证。
-        self._items[approval_id] = Approval(
+        self._records[approval_id] = ApprovalRecord(
             approval_id=approval_id,
-            user_id=user_id,
-            tenant_id=tenant_id,
+            user_id=context.user_id,
+            tenant_id=context.tenant_id,
             tool_name=tool_name,
-            digest=_approval_digest(tool_name, args),
+            digest=_approval_digest(tool_name, arguments),
             expires_at=time.time() + ttl_seconds,
         )
 
-    def consume(self, approval_id: str | None, prepared: PreparedCall, ctx: ExecutionContext) -> None:
-        # 审批必须未使用、未过期，且与当前用户、租户、工具和参数完全一致。
-        approval = self._items.get(approval_id or "")
-        valid = (
-            approval is not None
-            and not approval.used
-            and approval.expires_at >= time.time()
-            and approval.user_id == ctx.user_id
-            and approval.tenant_id == ctx.tenant_id
-            and approval.tool_name == prepared.tool.name
-            and approval.digest == _approval_digest(prepared.tool.name, prepared.args)
+    def consume(
+        self,
+        approval_id: str | None,
+        context: ExecutionContext,
+        tool_name: str,
+        arguments: ArgsModel,
+    ) -> bool:
+        record = self._records.get(approval_id or "")
+        valid = bool(
+            record
+            and not record.used
+            and record.expires_at >= time.time()
+            and record.user_id == context.user_id
+            and record.tenant_id == context.tenant_id
+            and record.tool_name == tool_name
+            and record.digest == _approval_digest(tool_name, arguments)
         )
-        if not valid:
-            raise PolicyDenied("APPROVAL_REQUIRED", "请确认本次退款的订单、金额和原因")
-        approval.used = True
+        if valid and record:
+            record.used = True
+        return valid
 
 
-class PermissionEngine:
-    # 调用前授权决策组件：按白名单、业务权限和审批要求判定调用状态。
-    def decide(self, tool: ToolDefinition, ctx: ExecutionContext) -> PermissionDecision:
-        # 白名单和 RBAC 是确认或 bypass 都不可跳过的硬边界。
-        if tool.name not in ctx.allowed_tools:
-            return PermissionDecision.DENY
-        if tool.policy.permission not in ctx.permissions:
-            return PermissionDecision.DENY
-        return PermissionDecision.ALLOW
-
-
-@dataclass
 class AuditSink:
-    # 审计输出端口：记录调用链路、主体、风险、结果与耗时等可观测信息。
-    records: list[dict[str, Any]] = field(default_factory=list)
+    def __init__(self) -> None:
+        self.records: list[AuditRecord] = []
 
-    async def write(self, record: Mapping[str, Any]) -> None:
-        # 持久化单条已脱敏的工具调用审计记录。
-        self.records.append(dict(record))
+    def append(self, record: AuditRecord) -> None:
+        self.records.append(record)
 
 
-# 识别令牌、密钥、密码和授权信息等敏感字段的匹配规则。
-SENSITIVE_KEY = re.compile(
-    r"token|secret|password|authorization|api_?key|credential|cookie|session|private_?key|access_?key",
-    re.I,
+DANGEROUS_SHELL_PATTERNS = (
+    re.compile(r"\brm\s+-rf\b", re.I),
+    re.compile(r"\bgit\s+push\s+--force\b", re.I),
+    re.compile(r"\bgit\s+reset\s+--hard\b", re.I),
+    re.compile(r"\bsudo\b", re.I),
+    re.compile(r"\bmkfs\b", re.I),
+    re.compile(r">\s*/dev/", re.I),
 )
-MODEL_MAX_DEPTH = 8
-MODEL_MAX_ITEMS = 50
-MODEL_MAX_STRING_LENGTH = 2_000
 
 
-def argument_keys(arguments: Any) -> list[str]:
-    # 审计只保留参数键名；畸形请求也不能因记录审计再次触发内部异常。
-    return sorted(str(key) for key in arguments) if isinstance(arguments, Mapping) else []
+def _is_dangerous_shell(command: str) -> bool:
+    return any(pattern.search(command) for pattern in DANGEROUS_SHELL_PATTERNS)
 
 
-def redact(value: Any) -> Any:
-    # 审计和返回模型前均做递归脱敏，避免令牌、密码和邮箱泄露。
+def _redact(value: Any) -> Any:
     if isinstance(value, Mapping):
         return {
-            key: "***" if SENSITIVE_KEY.search(str(key)) else redact(item)
+            key: "***" if re.search(r"token|secret|password|authorization", key, re.I) else _redact(item)
             for key, item in value.items()
         }
-    if isinstance(value, list):
-        return [redact(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(redact(item) for item in value)
+    if isinstance(value, (list, tuple)):
+        return [_redact(item) for item in value]
     if isinstance(value, str):
-        return re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "***@***", value)
+        value = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "***@***", value)
+        # ===== 任务 6：账号脱敏 =====
+        # 把 ACC-A-123456 变成 ACC-A-****3456：保留 "ACC-X-" 前缀和末 4 位，中间 2 位换成 ****。
+        # 返回内容里的账号会在这里被脱敏，邮箱脱敏在上一行已经做过。
+        value = re.sub(r"(ACC-[A-Z]-)\d{2}(\d{4})", r"\1****\2", value)
+        return value
     return value
 
 
-def project_for_model(value: Any, *, depth: int = 0) -> Any:
-    # 对不可信工具结果脱敏并限制规模，防止其挤占模型上下文或伪装为控制信息。
-    if depth >= MODEL_MAX_DEPTH:
-        return "[内容嵌套过深，已截断]"
-    if isinstance(value, Mapping):
-        items = list(value.items())
-        projected = {
-            str(key): project_for_model(item, depth=depth + 1)
-            for key, item in items[:MODEL_MAX_ITEMS]
-        }
-        if len(items) > MODEL_MAX_ITEMS:
-            projected["_truncated"] = "[字段过多，已截断]"
-        return redact(projected)
-    if isinstance(value, (list, tuple)):
-        projected = [project_for_model(item, depth=depth + 1) for item in value[:MODEL_MAX_ITEMS]]
-        if len(value) > MODEL_MAX_ITEMS:
-            projected.append("[项目过多，已截断]")
-        return redact(projected)
-    if isinstance(value, str):
-        text = value[:MODEL_MAX_STRING_LENGTH]
-        if len(value) > MODEL_MAX_STRING_LENGTH:
-            text += "[文本过长，已截断]"
-        return redact(text)
-    return redact(value)
+class PermissionEngine:
+    """固定优先级的三态权限状态机。"""
+
+    def __init__(self, rules: Sequence[PermissionRule], approvals: ApprovalStore) -> None:
+        self._rules = tuple(rules)
+        self._approvals = approvals
+
+    def _rule_matches(self, rule: PermissionRule, tool: ToolDefinition, arguments: ArgsModel) -> bool:
+        if rule.tool_name != tool.name:
+            return False
+        if rule.target_prefix is None:
+            return True
+        return tool.canonical_target(arguments).startswith(rule.target_prefix)
+
+    async def decide(
+        self,
+        tool: ToolDefinition,
+        arguments: ArgsModel,
+        context: ExecutionContext,
+    ) -> PermissionDecision:
+        # 1. deny-first：硬拒绝不能被 allow 或 bypass 覆盖。
+        if any(
+            rule.effect == "deny" and self._rule_matches(rule, tool, arguments)
+            for rule in self._rules
+        ):
+            return PermissionDecision(DecisionAction.DENY, "DENY_RULE", "命中 deny 规则", "rule")
+
+        # 2. plan 是执行层只读契约，而不是一句系统提示词。
+        if context.mode is PermissionMode.PLAN and tool.policy.effect is not Effect.READ:
+            return PermissionDecision(
+                DecisionAction.DENY,
+                "PLAN_MODE_DENIED",
+                "plan 模式禁止写操作和 Shell",
+                "mode",
+            )
+
+        # 3. 发现阶段过滤后，执行阶段仍然要重新检查白名单。
+        if tool.name not in context.allowed_tools:
+            return PermissionDecision(
+                DecisionAction.DENY,
+                "TOOL_NOT_ALLOWED",
+                "工具不在本轮执行白名单",
+                "whitelist",
+            )
+
+        # 4. 只相信认证层生成的 ExecutionContext。
+        if tool.policy.permission not in context.permissions:
+            return PermissionDecision(
+                DecisionAction.DENY,
+                "PERMISSION_DENIED",
+                f"缺少业务权限 {tool.policy.permission}",
+                "rbac",
+            )
+
+        # 5. 资源归属、状态和额度在 handler 之前验证。
+        try:
+            if tool.precheck:
+                await tool.precheck(arguments, context)
+        except PolicyDenied as error:
+            return PermissionDecision(DecisionAction.DENY, error.code, str(error), "business")
+
+        # 6. 高风险业务写操作必须使用一次性、参数绑定审批。
+        if tool.policy.requires_approval or tool.policy.risk is Risk.HIGH:
+            if self._approvals.consume(context.approval_id, context, tool.name, arguments):
+                return PermissionDecision(
+                    DecisionAction.ALLOW,
+                    "APPROVED",
+                    "审批与当前用户、租户、工具和参数完全匹配",
+                    "approval",
+                )
+            if context.mode is PermissionMode.DONT_ASK:
+                return PermissionDecision(
+                    DecisionAction.DENY,
+                    "APPROVAL_REQUIRED",
+                    "非交互模式无法完成高风险确认",
+                    "approval",
+                )
+            return PermissionDecision(
+                DecisionAction.CONFIRM,
+                "APPROVAL_REQUIRED",
+                "需要确认本次具体动作",
+                "approval",
+            )
+
+        # 7. bypass 只能跳过普通确认，不能跳过前面的硬边界。
+        if context.mode is PermissionMode.BYPASS_PERMISSIONS:
+            return PermissionDecision(
+                DecisionAction.ALLOW,
+                "BYPASS_ALLOWED",
+                "跳过普通确认，但硬边界已经全部通过",
+                "mode",
+            )
+
+        # 8. allow 规则只在 deny、plan、白名单、RBAC 和审批以后生效。
+        if any(
+            rule.effect == "allow" and self._rule_matches(rule, tool, arguments)
+            for rule in self._rules
+        ):
+            return PermissionDecision(DecisionAction.ALLOW, "ALLOW_RULE", "命中 allow 规则", "rule")
+
+        # 9. 正则只是教学兜底，生产中必须配合窄工具、AST 与沙箱。
+        if tool.policy.effect is Effect.SHELL and _is_dangerous_shell(
+            str(getattr(arguments, "command", ""))
+        ):
+            if context.mode is PermissionMode.DONT_ASK:
+                return PermissionDecision(
+                    DecisionAction.DENY,
+                    "DANGEROUS_OPERATION",
+                    "危险 Shell 在非交互模式下被拒绝",
+                    "risk",
+                )
+            return PermissionDecision(
+                DecisionAction.CONFIRM,
+                "DANGEROUS_OPERATION",
+                "危险 Shell 需要用户确认",
+                "risk",
+            )
+
+        return PermissionDecision(
+            DecisionAction.ALLOW,
+            "DEFAULT_ALLOWED",
+            "所有确定性检查均已通过",
+            "default",
+        )
 
 
 class ToolRuntime:
-    # 工具治理运行时：编排发现、前置门禁、受控执行、结果保护与审计闭环。
+    """模型、CLI、测试与未来 Provider 共用的唯一工具执行入口。"""
 
     def __init__(
         self,
         tools: Sequence[ToolDefinition],
-        permissions: PermissionEngine,
-        approvals: ApprovalStore,
-        audit: AuditSink,
+        permission_engine: PermissionEngine,
+        audit_sink: AuditSink,
     ) -> None:
-        # 装配工具注册表、授权、审批、审计依赖及按资源维度隔离的写锁。
-        names = [tool.name for tool in tools]
-        if not all(isinstance(name, str) and name for name in names) or len(names) != len(set(names)):
-            raise ValueError("工具名称必须非空且唯一")
-        for tool in tools:
-            if not issubclass(tool.parameters_model, StrictArgs):
-                raise ValueError(f"工具 {tool.name} 的参数模型必须继承 StrictArgs")
-            if tool.policy.timeout_seconds <= 0 or tool.policy.max_retries < 0:
-                raise ValueError(f"工具 {tool.name} 的超时或重试配置无效")
         self._tools = {tool.name: tool for tool in tools}
-        self.permissions = permissions
-        self.approvals = approvals
-        self.audit = audit
-        self._locks: dict[str, asyncio.Lock] = {}
+        self._permission_engine = permission_engine
+        self._audit = audit_sink
 
-    def model_tools(self, ctx: ExecutionContext) -> list[dict[str, Any]]:
-        # 只向模型暴露当前上下文下可调用的工具，避免能力泄露。
+    def model_tools(self, context: ExecutionContext) -> list[dict[str, Any]]:
+        """发现期白名单：减少模型可见能力，不把 handler 暴露给模型。"""
+
         return [
             tool.to_model_tool()
             for tool in self._tools.values()
-            if self.permissions.decide(tool, ctx) is not PermissionDecision.DENY
+            if tool.name in context.allowed_tools
         ]
 
-    async def before_tool_call(self, call: ToolCall, ctx: ExecutionContext) -> PreparedCall:
-        # 门禁顺序：参数 -> 硬拒绝 -> plan -> 白名单/RBAC -> 预检 -> 审批 -> bypass -> allow。
-        if not isinstance(call.id, str) or not call.id or not isinstance(call.name, str) or not call.name:
-            raise PolicyDenied("INVALID_ARGUMENT", "工具调用标识和名称必须为非空字符串")
-        if not isinstance(call.arguments, Mapping):
-            raise PolicyDenied("INVALID_ARGUMENT", "工具参数必须为对象")
-        if not isinstance(ctx.mode, PermissionMode):
-            raise PolicyDenied("INVALID_CONTEXT", "执行模式无效")
+    async def invoke(self, call: ToolCall, context: ExecutionContext) -> ToolResult:
+        started = time.perf_counter()
         tool = self._tools.get(call.name)
         if tool is None:
-            raise PolicyDenied("TOOL_NOT_ALLOWED", f"工具 {call.name} 不在本轮白名单")
+            return self._rejected(call, context, "TOOL_NOT_FOUND", "工具不存在")
 
+        # prepare-1：Pydantic 把不可信字典转换成 handler 可接收的业务对象。
         try:
-            args = tool.parameters_model.model_validate(call.arguments)
-        except ValidationError as exc:
-            errors = [
-                {"path": ".".join(str(item) for item in item["loc"]), "message": item["msg"]}
-                for item in exc.errors()
+            arguments = tool.parameters_model.model_validate(call.arguments)
+        except ValidationError as error:
+            details = [
+                {"path": ".".join(map(str, item["loc"])), "message": item["msg"]}
+                for item in error.errors(include_url=False)
             ]
-            raise PolicyDenied("INVALID_ARGUMENT", "参数校验失败", errors) from exc
+            return self._rejected(call, context, "INVALID_ARGUMENT", details)
 
-        if tool.policy.denied or not tool.policy.enabled:
-            raise PolicyDenied("DENY_RULE", "命中 deny 规则")
-        if ctx.mode is PermissionMode.PLAN and tool.policy.effect in {Effect.WRITE, Effect.SHELL}:
-            raise PolicyDenied("PLAN_MODE_DENIED", "plan 模式禁止写操作和 Shell")
+        # prepare-2：执行期重新授权，返回 allow / deny / confirm。
+        decision = await self._permission_engine.decide(tool, arguments, context)
+        self._audit.append(
+            AuditRecord(
+                trace_id=context.trace_id,
+                tool_call_id=call.tool_call_id,
+                tool_name=call.name,
+                user_id=context.user_id,
+                tenant_id=context.tenant_id,
+                phase="decision",
+                decision=decision.action,
+                code=decision.code,
+                argument_keys=tuple(sorted(call.arguments)),
+            )
+        )
+        if decision.action is not DecisionAction.ALLOW:
+            return ToolResult(
+                tool_call_id=call.tool_call_id,
+                tool_name=call.name,
+                ok=False,
+                action=decision.action,
+                code=decision.code,
+                content=decision.reason,
+            )
 
-        decision = self.permissions.decide(tool, ctx)
-        if decision is PermissionDecision.DENY:
-            if tool.name not in ctx.allowed_tools:
-                raise PolicyDenied("TOOL_NOT_ALLOWED", f"工具 {call.name} 不在本轮白名单")
-            raise PolicyDenied("PERMISSION_DENIED", f"缺少权限 {tool.policy.permission}")
+        # execute：只有通过全部确定性检查后，handler 才可能产生副作用。
+        try:
+            raw = await self._execute_with_recovery(tool, call.tool_call_id, arguments, context)
+        except TimeoutError:
+            code = "TIMEOUT" if tool.policy.effect is Effect.READ or tool.policy.idempotent else "TIMEOUT_UNKNOWN"
+            return self._failed(call, context, started, code, "工具执行超时")
+        except PolicyDenied as error:
+            return self._failed(call, context, started, error.code, str(error))
+        except Exception as error:  # 生产中映射异常类型，不把 traceback 交给模型。
+            return self._failed(call, context, started, "TOOL_ERROR", str(error))
 
-        prepared = PreparedCall(call=call, tool=tool, args=args, decision=decision)
-        if tool.precheck:
-            await tool.precheck(args, ctx)
-        if tool.policy.requires_approval:
-            if ctx.mode is PermissionMode.DONT_ASK:
-                raise PolicyDenied("APPROVAL_REQUIRED", "当前模式无法请求强制审批")
-            self.approvals.consume(ctx.approval_id, prepared, ctx)
-        if tool.policy.requires_confirmation:
-            if ctx.mode is PermissionMode.DONT_ASK:
-                raise PolicyDenied("CONFIRMATION_REQUIRED", "当前模式无法请求用户确认")
-            if ctx.mode is not PermissionMode.BYPASS_PERMISSIONS:
-                raise PolicyDenied("CONFIRMATION_REQUIRED", "该操作需要用户确认")
-        return prepared
+        # finalize：先投影与脱敏，再形成模型能看见的 ToolResult。
+        safe_content = _redact(dict(raw))
+        latency_ms = round((time.perf_counter() - started) * 1_000)
+        self._audit.append(
+            AuditRecord(
+                trace_id=context.trace_id,
+                tool_call_id=call.tool_call_id,
+                tool_name=call.name,
+                user_id=context.user_id,
+                tenant_id=context.tenant_id,
+                phase="execution",
+                decision="executed",
+                code="OK",
+                argument_keys=tuple(sorted(call.arguments)),
+                latency_ms=latency_ms,
+            )
+        )
+        return ToolResult(call.tool_call_id, call.name, True, DecisionAction.ALLOW, "OK", safe_content)
 
-    async def _execute_once(self, prepared: PreparedCall, ctx: ExecutionContext) -> dict[str, Any]:
-        # 在工具策略规定的时限内执行一次实际处理器调用。
-        async with asyncio.timeout(prepared.tool.policy.timeout_seconds):
-            return await prepared.tool.handler(prepared.args, ctx)
-
-    async def _execute_with_recovery(self, prepared: PreparedCall, ctx: ExecutionContext) -> dict[str, Any]:
-        # 只重试读操作或显式幂等的写操作，避免重复产生不可逆副作用。
-        policy = prepared.tool.policy
-        retries = policy.max_retries if policy.effect is Effect.READ or policy.idempotent else 0
+    async def _execute_with_recovery(
+        self,
+        tool: ToolDefinition,
+        tool_call_id: str,
+        arguments: ArgsModel,
+        context: ExecutionContext,
+    ) -> Mapping[str, Any]:
+        retries = tool.policy.max_retries if tool.policy.effect is Effect.READ or tool.policy.idempotent else 0
         for attempt in range(retries + 1):
             try:
-                return await self._execute_once(prepared, ctx)
+                async with asyncio.timeout(tool.policy.timeout_seconds):
+                    return await tool.handler(tool_call_id, arguments, context)
             except TransientToolError:
                 if attempt == retries:
                     raise
-                await asyncio.sleep(0.05 * (2**attempt))
+                await asyncio.sleep(min(0.05 * (2**attempt), 0.2))
         raise AssertionError("unreachable")
 
-    async def _execute(self, prepared: PreparedCall, ctx: ExecutionContext) -> dict[str, Any]:
-        # 按读写语义调度：读操作直接执行，写操作按业务资源串行化。
-        policy = prepared.tool.policy
-        if policy.effect is Effect.READ:
-            return await self._execute_with_recovery(prepared, ctx)
-
-        key = prepared.tool.canonical_target(prepared.args, ctx)
-        # 同一业务目标的写操作串行执行，防止并发请求造成重复或竞争。
-        lock = self._locks.setdefault(key, asyncio.Lock())
-        async with lock:
-            return await self._execute_with_recovery(prepared, ctx)
-
-    async def after_tool_call(
+    def _rejected(
         self,
-        prepared: PreparedCall,
-        ctx: ExecutionContext,
-        *,
-        ok: bool,
-        content: Mapping[str, Any],
-        error_code: str | None,
-        started_at: float,
+        call: ToolCall,
+        context: ExecutionContext,
+        code: str,
+        content: Any,
     ) -> ToolResult:
-        # 对执行结果脱敏、写入结构化审计，并封装为安全的 Harness 返回结果。
-        safe_content = redact(content)
-        await self.audit.write(
-            {
-                "trace_id": ctx.trace_id,
-                "tool_call_id": prepared.call.id,
-                "tool_name": prepared.tool.name,
-                "user_id": ctx.user_id,
-                "tenant_id": ctx.tenant_id,
-                "decision": prepared.decision,
-                "effect": prepared.tool.policy.effect,
-                "risk": prepared.tool.policy.risk,
-                "ok": ok,
-                "error_code": error_code,
-                "duration_ms": round((time.monotonic() - started_at) * 1000, 2),
-                "argument_keys": argument_keys(prepared.call.arguments),
-            }
-        )
-        return ToolResult(
-            tool_call_id=prepared.call.id,
-            tool_name=prepared.tool.name,
-            ok=ok,
-            content=safe_content,
-            error_code=error_code,
-        )
-
-    async def invoke(self, call: ToolCall, ctx: ExecutionContext) -> ToolResult:
-        # 单次调用总编排：前置治理 -> 受控执行 -> 异常归一化 -> 结果保护与审计。
-        started_at = time.monotonic()
-        try:
-            prepared = await self.before_tool_call(call, ctx)
-        except PolicyDenied as exc:
-            await self.audit.write(
-                {
-                    "trace_id": ctx.trace_id,
-                    "tool_call_id": call.id,
-                    "tool_name": call.name,
-                    "user_id": ctx.user_id,
-                    "tenant_id": ctx.tenant_id,
-                    "decision": PermissionDecision.DENY,
-                    "ok": False,
-                    "error_code": exc.code,
-                    "duration_ms": round((time.monotonic() - started_at) * 1000, 2),
-                    "argument_keys": argument_keys(call.arguments),
-                }
+        self._audit.append(
+            AuditRecord(
+                trace_id=context.trace_id,
+                tool_call_id=call.tool_call_id,
+                tool_name=call.name,
+                user_id=context.user_id,
+                tenant_id=context.tenant_id,
+                phase="decision",
+                decision="deny",
+                code=code,
+                argument_keys=tuple(sorted(call.arguments)),
             )
-            return ToolResult(call.id, call.name, False, redact(exc.content), exc.code)
-
-        await self.audit.write(
-            {
-                "trace_id": ctx.trace_id,
-                "tool_call_id": call.id,
-                "tool_name": call.name,
-                "user_id": ctx.user_id,
-                "tenant_id": ctx.tenant_id,
-                "decision": prepared.decision,
-                "stage": "authorized",
-                "duration_ms": round((time.monotonic() - started_at) * 1000, 2),
-                "argument_keys": argument_keys(call.arguments),
-            }
         )
+        return ToolResult(call.tool_call_id, call.name, False, DecisionAction.DENY, code, content)
 
-        try:
-            content = await self._execute(prepared, ctx)
-            return await self.after_tool_call(
-                prepared,
-                ctx,
-                ok=True,
-                content=content,
-                error_code=None,
-                started_at=started_at,
+    def _failed(
+        self,
+        call: ToolCall,
+        context: ExecutionContext,
+        started: float,
+        code: str,
+        content: Any,
+    ) -> ToolResult:
+        self._audit.append(
+            AuditRecord(
+                trace_id=context.trace_id,
+                tool_call_id=call.tool_call_id,
+                tool_name=call.name,
+                user_id=context.user_id,
+                tenant_id=context.tenant_id,
+                phase="execution",
+                decision="failed",
+                code=code,
+                argument_keys=tuple(sorted(call.arguments)),
+                latency_ms=round((time.perf_counter() - started) * 1_000),
             )
-        except PolicyDenied as exc:
-            code, message = exc.code, str(exc)
-        except TimeoutError:
-            code = "TIMEOUT_UNKNOWN" if prepared.tool.policy.effect is Effect.WRITE else "TIMEOUT"
-            message = "写操作结果未知，请按业务 ID 查询或转人工" if code == "TIMEOUT_UNKNOWN" else "查询超时，可稍后重试"
-        except TransientToolError:
-            code, message = "TEMPORARY_UNAVAILABLE", "依赖暂时不可用，请稍后重试"
-        except Exception:
-            code, message = "TOOL_ERROR", "工具执行失败，请联系人工处理"
-
-        return await self.after_tool_call(
-            prepared,
-            ctx,
-            ok=False,
-            content={"message": message},
-            error_code=code,
-            started_at=started_at,
         )
-
-    async def invoke_batch(self, calls: Sequence[ToolCall], ctx: ExecutionContext) -> list[ToolResult]:
-        # 批量调用调度器：纯读并发执行；含写操作时保持模型给出的因果顺序。
-        # 纯读批次可并发；混入写操作时整批串行，保留模型给出的因果顺序。
-        has_write = any(
-            (tool := self._tools.get(call.name)) is not None and tool.policy.effect is Effect.WRITE
-            for call in calls
-        )
-        if has_write:
-            return [await self.invoke(call, ctx) for call in calls]
-        return list(await asyncio.gather(*(self.invoke(call, ctx) for call in calls)))
+        return ToolResult(call.tool_call_id, call.name, False, DecisionAction.DENY, code, content)
 
 
-# 示例订单数据源：以租户和订单号共同隔离订单领域数据。
-ORDERS: dict[tuple[str, str], dict[str, Any]] = {
+ORDERS = {
     ("tenant_a", "ord_1001"): {
         "status": "paid",
-        "refundable": "399.00",
+        "refundable": 399.0,
         "customer_email": "alice@example.com",
     }
 }
-# 示例退款结果存储：用于体现按订单幂等返回的写操作效果。
-REFUNDS: dict[tuple[str, str], dict[str, Any]] = {}
+# ===== 任务 1：模拟账户数据 =====
+# Key 为 (tenant_id, account_id)，带上 tenant_id 是为了租户隔离：同一账号在不同租户下互不相干。
+# Value 为余额（float）。
+# 注意：ACCOUNTS 是模块级可变状态，测试会按用例快照还原，所以必须写成可变的 dict。
+ACCOUNTS: dict[tuple[str, str], float] = {
+    ("tenant_a", "ACC-A-123456"): 100_000.0,
+    ("tenant_a", "ACC-A-654321"): 5_000.0,
+    ("tenant_a", "ACC-A-888888"): 20_000.0,
+    ("tenant_b", "ACC-B-111111"): 50_000.0,
+}
+SIDE_EFFECTS = {"refund_executions": 0, "shell_executions": 0}
 
 
-async def get_order(args: StrictArgs, ctx: ExecutionContext) -> dict[str, Any]:
-    # 查询处理器：在租户隔离范围内读取订单，返回内容由运行时统一脱敏。
-    assert isinstance(args, GetOrderArgs)
-    order = ORDERS.get((ctx.tenant_id, args.order_id))
-    if order is None:
-        raise ValueError("order not found")
-    return {"order_id": args.order_id, **order, "access_token": "do-not-leak"}
+def reset_side_effects() -> None:
+    SIDE_EFFECTS.update(refund_executions=0, shell_executions=0)
 
 
-async def check_refund(args: StrictArgs, ctx: ExecutionContext) -> None:
-    # 退款业务预检：在执行副作用前校验订单状态与可退金额。
-    assert isinstance(args, CreateRefundArgs)
-    order = ORDERS.get((ctx.tenant_id, args.order_id))
-    if order is None or order["status"] != "paid":
-        raise PolicyDenied("BUSINESS_RULE_DENIED", "订单不存在或当前状态不可退款")
-    if args.amount > Decimal(order["refundable"]):
+async def get_order_handler(
+    _tool_call_id: str,
+    raw_arguments: ArgsModel,
+    context: ExecutionContext,
+) -> Mapping[str, Any]:
+    arguments = raw_arguments
+    assert isinstance(arguments, GetOrderArgs)
+    order = ORDERS.get((context.tenant_id, arguments.order_id))
+    if not order:
+        raise PolicyDenied("ORDER_NOT_FOUND", "当前租户下不存在该订单")
+    return {**order, "access_token": "tok_demo_should_not_leak"}
+
+
+async def refund_precheck(raw_arguments: ArgsModel, context: ExecutionContext) -> None:
+    arguments = raw_arguments
+    assert isinstance(arguments, CreateRefundArgs)
+    order = ORDERS.get((context.tenant_id, arguments.order_id))
+    if not order or order["status"] != "paid":
+        raise PolicyDenied("BUSINESS_RULE_DENIED", "订单不存在或状态不可退款")
+    if arguments.amount > float(order["refundable"]):
         raise PolicyDenied("BUSINESS_RULE_DENIED", "退款金额超过可退金额")
 
 
-async def create_refund(args: StrictArgs, ctx: ExecutionContext) -> dict[str, Any]:
-    # 退款写入处理器：按租户订单维度幂等创建并返回退款受理结果。
-    assert isinstance(args, CreateRefundArgs)
-    key = (ctx.tenant_id, args.order_id)
-    if key in REFUNDS:
-        return REFUNDS[key]
-    result = {
+# ===== 任务 3：业务预检 =====
+# 只做判断，不改余额。不满足就 raise PolicyDenied，框架会把它变成拒绝结果。
+async def transfer_precheck(raw_arguments: ArgsModel, context: ExecutionContext) -> None:
+    arguments = raw_arguments
+    assert isinstance(arguments, TransferArgs)
+
+    # 1. 教学专用规则：金额落在 (50000, 80000] 直接拒绝。
+    #    注意这不是真实的单笔限额：超过 80000 的金额必须能通过预检，留给任务 4 的超时分支。
+    if 50_000 < arguments.amount <= 80_000:
+        raise PolicyDenied("EXCEED_LIMIT", "转账金额超过单笔限额")
+
+    # 2. 余额检查。用可信的 context.tenant_id 拼 Key，模型无法指定别的租户。
+    #    账户不存在时按余额 0 处理，于是也会被判为余额不足。
+    balance = ACCOUNTS.get((context.tenant_id, arguments.from_account), 0.0)
+    if balance < arguments.amount:
+        raise PolicyDenied("INSUFFICIENT_BALANCE", "转出账户余额不足")
+
+
+async def create_refund_handler(
+    tool_call_id: str,
+    raw_arguments: ArgsModel,
+    context: ExecutionContext,
+) -> Mapping[str, Any]:
+    arguments = raw_arguments
+    assert isinstance(arguments, CreateRefundArgs)
+    SIDE_EFFECTS["refund_executions"] += 1
+    return {
         "refund_id": "ref_9001",
-        "idempotency_key": ctx.idempotency_key,
-        "tenant_id": ctx.tenant_id,
-        "order_id": args.order_id,
-        "amount": float(args.amount),
+        "idempotency_key": tool_call_id,
+        "tenant_id": context.tenant_id,
+        "order_id": arguments.order_id,
+        "amount": arguments.amount,
         "status": "accepted",
     }
-    REFUNDS[key] = result
-    return result
 
 
-async def run_shell(args: StrictArgs, _ctx: ExecutionContext) -> dict[str, Any]:
-    assert isinstance(args, RunShellArgs)
-    raise AssertionError("disabled shell tool must not execute")
+# ===== 任务 4：转账处理函数 =====
+# 真正执行转账的地方。顺序很重要：先处理超时，再确认转入账户，最后才改余额，
+# 这样任何一步失败都不会留下"钱被扣了却没转出去"的中间状态。
+async def transfer_handler(
+    tool_call_id: str,
+    raw_arguments: ArgsModel,
+    context: ExecutionContext,
+) -> Mapping[str, Any]:
+    arguments = raw_arguments
+    assert isinstance(arguments, TransferArgs)
+
+    # 1. 超时模拟：金额超过 80000 时故意睡 3 秒。
+    #    睡在扣款之前，框架的超时一旦触发，余额不会被改动。
+    if arguments.amount > 80_000:
+        await asyncio.sleep(3.0)
+
+    # 2. 转入账户必须存在（同样按可信租户查找）。不存在就不能扣款。
+    from_key = (context.tenant_id, arguments.from_account)
+    to_key = (context.tenant_id, arguments.to_account)
+    if to_key not in ACCOUNTS:
+        raise PolicyDenied("ACCOUNT_NOT_FOUND", "转入账户不存在")
+
+    # 3. 改余额：转出账户扣款，转入账户入账。
+    ACCOUNTS[from_key] -= arguments.amount
+    ACCOUNTS[to_key] += arguments.amount
+
+    # 4. 返回结果。txn_id 取 tool_call_id 的后 6 位。
+    #    这里返回的是完整账号；账号脱敏由框架在返回前统一经过 _redact 完成（任务 6）。
+    return {
+        "txn_id": tool_call_id[-6:],
+        "from": arguments.from_account,
+        "to": arguments.to_account,
+        "amount": arguments.amount,
+        "status": "accepted",
+    }
 
 
-def build_governance() -> tuple[ToolRuntime, ApprovalStore, AuditSink]:
-    # 组合根：注册订单工具及其治理策略，并装配运行时依赖。
-    approvals = ApprovalStore()
-    audit = AuditSink()
-    tools = [
+async def simulated_shell_handler(
+    _tool_call_id: str,
+    raw_arguments: ArgsModel,
+    _context: ExecutionContext,
+) -> Mapping[str, Any]:
+    arguments = raw_arguments
+    assert isinstance(arguments, RunShellArgs)
+    SIDE_EFFECTS["shell_executions"] += 1
+    return {
+        "simulated": True,
+        "command": arguments.command,
+        "stdout": "教学模拟：没有创建真实子进程",
+    }
+
+
+def build_tools() -> list[ToolDefinition]:
+    return [
         ToolDefinition(
             name="get_order",
-            description="查询订单当前状态和可退款金额。",
+            description="查询当前租户订单状态和可退金额",
             parameters_model=GetOrderArgs,
-            policy=ToolPolicy(
-                effect=Effect.READ,
-                risk=Risk.LOW,
-                permission="order:read",
-                timeout_seconds=1,
-                max_retries=2,
-                idempotent=True,
-            ),
-            handler=get_order,
-            canonical_target=lambda args, ctx: f"{ctx.tenant_id}:{args.order_id}",
+            policy=ToolPolicy(Effect.READ, Risk.MEDIUM, "order:read", False, 1.0, 2, True),
+            handler=get_order_handler,
+            canonical_target=lambda args: str(getattr(args, "order_id")),
         ),
         ToolDefinition(
             name="create_refund",
-            description="为已支付订单创建退款申请。",
+            description="为当前租户的已支付订单创建退款",
             parameters_model=CreateRefundArgs,
-            policy=ToolPolicy(
-                effect=Effect.WRITE,
-                risk=Risk.HIGH,
-                permission="refund:create",
-                requires_approval=True,
-                timeout_seconds=2,
-                max_retries=0,
-                idempotent=False,
-            ),
-            handler=create_refund,
-            precheck=check_refund,
-            canonical_target=lambda args, ctx: f"{ctx.tenant_id}:{args.order_id}",
+            policy=ToolPolicy(Effect.WRITE, Risk.HIGH, "refund:create", True, 2.0, 0, False),
+            handler=create_refund_handler,
+            precheck=refund_precheck,
+            canonical_target=lambda args: f"{getattr(args, 'order_id')}:{getattr(args, 'amount')}",
         ),
         ToolDefinition(
             name="run_shell",
-            description="执行受控 Shell 命令。",
+            description="教学用模拟 Shell，不执行真实系统命令",
             parameters_model=RunShellArgs,
-            policy=ToolPolicy(
-                effect=Effect.SHELL,
-                risk=Risk.HIGH,
-                permission="shell:run",
-                enabled=False,
+            policy=ToolPolicy(Effect.SHELL, Risk.MEDIUM, "shell:run", False, 1.0, 0, False),
+            handler=simulated_shell_handler,
+            canonical_target=lambda args: str(getattr(args, "command")),
+        ),
+        # ===== 任务 5：注册 transfer 工具 =====
+        # 把转账接进治理框架：参数校验、预检、权限、审批、超时、脱敏、审计都由框架统一处理。
+        # 写操作、非幂等，所以 max_retries=0（重试可能重复扣款）。
+        # timeout_seconds 设为 2.0，小于任务 4 里模拟的 3 秒，超时演示才能在扣款前被掐断。
+        # permission 用 "transfer:execute"，与测试里授予的权限一致。
+        ToolDefinition(
+            name="transfer",
+            description="在同一租户的两个账户之间转账",
+            parameters_model=TransferArgs,
+            policy=ToolPolicy(Effect.WRITE, Risk.HIGH, "transfer:execute", True, 2.0, 0, False),
+            handler=transfer_handler,
+            canonical_target=lambda args: (
+                f"{getattr(args, 'from_account')}->{getattr(args, 'to_account')}"
             ),
-            handler=run_shell,
-            canonical_target=lambda args, ctx: "shell",
+            precheck=transfer_precheck,
         ),
     ]
-    return ToolRuntime(tools, PermissionEngine(), approvals, audit), approvals, audit
 
 
-async def main() -> None:
-    # 示例入口：演示工具发现、查询脱敏、审批拦截与审批后退款的完整流程。
-    runtime, approvals, audit = build_governance()
-    base_ctx = ExecutionContext(
-        trace_id="trace_001",
+DEFAULT_RULES = (
+    PermissionRule("deny", "run_shell", "rm -rf"),
+    PermissionRule("deny", "run_shell", "git push --force"),
+    PermissionRule("allow", "run_shell", "pytest"),
+)
+
+
+def base_context(**overrides: Any) -> ExecutionContext:
+    context = ExecutionContext(
+        trace_id="trace_demo",
         user_id="u_100",
         tenant_id="tenant_a",
+        mode=PermissionMode.DEFAULT,
         permissions=frozenset({"order:read", "refund:create", "shell:run"}),
         allowed_tools=frozenset({"get_order", "create_refund", "run_shell"}),
     )
+    return replace(context, **overrides)
 
-    read_call = ToolCall("call_01", "get_order", {"order_id": "ord_1001"})
-    refund_call = ToolCall(
-        "call_02",
-        "create_refund",
-        {"order_id": "ord_1001", "amount": "399.00", "reason": "退款商品存在质量问题"},
-    )
-    approved_refund_call = ToolCall(
-        "call_03",
-        "create_refund",
-        {"order_id": "ord_1001", "amount": "399.00", "reason": "退款商品存在质量问题"},
-    )
-    invalid_refund_call = ToolCall(
-        "call_04",
-        "create_refund",
-        {
-            "order_id": "ord_1001",
-            "amount": "399.00",
-            "reason": "退款商品存在质量问题",
-            "user_id": "u_100",
-            "approved": True,
-        },
-    )
-    shell_call = ToolCall("call_05", "run_shell", {"command": "whoami"})
-    plan_refund_call = ToolCall(
-        "call_06",
-        "create_refund",
-        {"order_id": "ord_1001", "amount": "399.00", "reason": "退款商品存在质量问题"},
-    )
 
-    def output(result: ToolResult) -> None:
-        action = (
-            PermissionDecision.ALLOW
-            if result.ok
-            else PermissionDecision.CONFIRM
-            if result.error_code == "APPROVAL_REQUIRED"
-            else PermissionDecision.DENY
-        )
-        print(
-            json.dumps(
-                {
-                    "tool_call_id": result.tool_call_id,
-                    "tool_name": result.tool_name,
-                    "ok": result.ok,
-                    "action": action,
-                    "code": result.error_code or "OK",
-                    "content": result.content,
-                },
-                ensure_ascii=False,
-                default=str,
-            )
-        )
+def build_runtime(
+    *,
+    approvals: ApprovalStore | None = None,
+    audit: AuditSink | None = None,
+    rules: Sequence[PermissionRule] = DEFAULT_RULES,
+) -> tuple[ToolRuntime, ApprovalStore, AuditSink]:
+    approval_store = approvals or ApprovalStore()
+    audit_sink = audit or AuditSink()
+    engine = PermissionEngine(rules, approval_store)
+    return ToolRuntime(build_tools(), engine, audit_sink), approval_store, audit_sink
 
-    output(await runtime.invoke(read_call, base_ctx))
-    output(await runtime.invoke(refund_call, base_ctx))
 
-    refund_args = CreateRefundArgs.model_validate(refund_call.arguments)
-    approvals.approve(
-        "approval_01",
-        user_id=base_ctx.user_id,
-        tenant_id=base_ctx.tenant_id,
-        tool_name=refund_call.name,
-        args=refund_args,
-    )
-    approved_ctx = ExecutionContext(
-        **{**asdict(base_ctx), "approval_id": "approval_01", "idempotency_key": approved_refund_call.id}
-    )
-    output(await runtime.invoke(approved_refund_call, approved_ctx))
-    output(await runtime.invoke(invalid_refund_call, base_ctx))
-    output(await runtime.invoke(shell_call, base_ctx))
-    output(
+async def run_offline_demo() -> None:
+    reset_side_effects()
+    runtime, approvals, audit = build_runtime()
+    context = base_context()
+    refund_arguments = {"order_id": "ord_1001", "amount": 399.0, "reason": "商品存在质量问题"}
+
+    results = [
+        await runtime.invoke(ToolCall("call_01", "get_order", {"order_id": "ord_1001"}), context),
+        await runtime.invoke(ToolCall("call_02", "create_refund", refund_arguments), context),
+    ]
+    approvals.approve("approval_01", context, "create_refund", refund_arguments)
+    results.append(
         await runtime.invoke(
-            plan_refund_call,
-            ExecutionContext(**{**asdict(base_ctx), "mode": PermissionMode.PLAN}),
+            ToolCall("call_03", "create_refund", refund_arguments),
+            replace(context, approval_id="approval_01"),
         )
     )
-    print(json.dumps({"side_effects": {"refund_executions": len(REFUNDS), "shell_executions": 0}, "audit_records": len(audit.records)}, ensure_ascii=False))
+    results.extend(
+        [
+            await runtime.invoke(
+                ToolCall(
+                    "call_04",
+                    "create_refund",
+                    {**refund_arguments, "user_id": "admin", "approved": True},
+                ),
+                context,
+            ),
+            await runtime.invoke(
+                ToolCall("call_05", "run_shell", {"command": "rm -rf /tmp/demo"}),
+                replace(context, mode=PermissionMode.BYPASS_PERMISSIONS),
+            ),
+            await runtime.invoke(
+                ToolCall("call_06", "create_refund", refund_arguments),
+                replace(context, mode=PermissionMode.PLAN, approval_id="approval_01"),
+            ),
+        ]
+    )
+
+    for result in results:
+        print(json.dumps(result.__dict__ if hasattr(result, "__dict__") else {
+            "tool_call_id": result.tool_call_id,
+            "tool_name": result.tool_name,
+            "ok": result.ok,
+            "action": result.action,
+            "code": result.code,
+            "content": result.content,
+        }, ensure_ascii=False, default=str))
+    print(json.dumps({"side_effects": SIDE_EFFECTS, "audit_records": len(audit.records)}, ensure_ascii=False))
+
+
+async def run_deepseek_agent(user_input: str) -> None:
+    """可选真实模型闭环；所有工具调用仍经过同一个 ToolRuntime.invoke。"""
+
+    from openai import AsyncOpenAI
+
+    api_key = os.environ.get("DEEPSEEK_API_KEY")
+    if not api_key:
+        raise RuntimeError("请先设置环境变量 DEEPSEEK_API_KEY")
+
+    runtime, _, _ = build_runtime()
+    context = base_context(allowed_tools=frozenset({"get_order"}))
+    client = AsyncOpenAI(api_key=api_key, base_url=os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com"))
+    model = os.getenv("DEEPSEEK_MODEL", "deepseek-v4-flash")
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": "你是订单助手。只根据工具结果回答，不得伪造订单事实。",
+        },
+        {"role": "user", "content": user_input},
+    ]
+
+    for _round in range(8):
+        stream = await client.chat.completions.create(
+            model=model,
+            messages=messages,
+            tools=runtime.model_tools(context),
+            stream=True,
+            extra_body={"thinking": {"type": "disabled"}},
+        )
+        text_parts: list[str] = []
+        pending_calls: dict[int, dict[str, Any]] = {}
+
+        async for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            if delta.content:
+                text_parts.append(delta.content)
+                print(delta.content, end="", flush=True)
+            for delta_call in delta.tool_calls or []:
+                current = pending_calls.setdefault(
+                    delta_call.index,
+                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                )
+                if delta_call.id:
+                    current["id"] = delta_call.id
+                if delta_call.function:
+                    if delta_call.function.name:
+                        current["function"]["name"] += delta_call.function.name
+                    if delta_call.function.arguments:
+                        current["function"]["arguments"] += delta_call.function.arguments
+
+        provider_calls = [pending_calls[index] for index in sorted(pending_calls)]
+        assistant_message: dict[str, Any] = {"role": "assistant", "content": "".join(text_parts)}
+        if provider_calls:
+            assistant_message["tool_calls"] = provider_calls
+        messages.append(assistant_message)
+
+        if not provider_calls:
+            print()
+            return
+
+        if text_parts:
+            print()
+        for provider_call in provider_calls:
+            try:
+                raw_arguments = json.loads(provider_call["function"]["arguments"])
+            except json.JSONDecodeError:
+                raw_arguments = {"_invalid_json": provider_call["function"]["arguments"]}
+            result = await runtime.invoke(
+                ToolCall(provider_call["id"], provider_call["function"]["name"], raw_arguments),
+                context,
+            )
+            print(f"[tool_result] {result.tool_name} {result.code}")
+            messages.append(result.to_tool_message())
+
+    raise RuntimeError("Agent Loop 超过最大轮数 8")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Python 工具治理与权限状态机演示")
+    parser.add_argument("--agent", action="store_true", help="使用 DeepSeek 运行真实 Agent Loop")
+    parser.add_argument("--input", default="请查询订单 ord_1001 的状态和可退金额")
+    return parser.parse_args()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    cli_args = parse_args()
+    asyncio.run(run_deepseek_agent(cli_args.input) if cli_args.agent else run_offline_demo())
